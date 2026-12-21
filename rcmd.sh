@@ -28,7 +28,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.3.1"
+CLIENT_VERSION="3.4.0"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
@@ -51,6 +51,8 @@ Options:
                         pseudo-terminal: keys, Ctrl+C, arrows, resize, colours
       --color           force ANSI colour on (default: on when stdout is a terminal)
       --no-color        force ANSI colour off (e.g. when piping to a file)
+      --no-color-map    keep the terminal's own palette instead of mapping the
+                        Windows console colours (Campbell) onto it
       --send <text>     write a line to stdin of the process running in the session
       --interrupt       send Ctrl+C to the process in the session (soft: cleanup can run)
       --kill            stop the process running in the session now (whole process tree)
@@ -86,7 +88,7 @@ fi
 # Options -------------------------------------------------------------------
 CWD=""; TIMEOUT=""; SESSION=""; SEND=""; HAS_SEND=0
 DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0; DO_KILL=0; DO_INTERRUPT=0; DO_PS=0
-COLOR=""; INTERACTIVE=0
+COLOR=""; COLOR_MAP=1; INTERACTIVE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -98,6 +100,7 @@ while [[ $# -gt 0 ]]; do
     -P|--no-prompt) SHOW_PROMPT=0; shift ;;
     --color)      COLOR=1; shift ;;
     --no-color)   COLOR=0; shift ;;
+    --no-color-map) COLOR_MAP=0; shift ;;
     -i|--interactive) INTERACTIVE=1; shift ;;
     --kill)       DO_KILL=1; shift ;;
     --interrupt)  DO_INTERRUPT=1; shift ;;
@@ -279,7 +282,8 @@ run_interactive() {
   args_json="$(printf '%s\0' "$@" | tr '\0' '\n' | jq -R -s -c 'split("\n") | map(select(length > 0))')"
   payload="$(jq -n -c --argjson args "$args_json" --argjson cols "$cols" --argjson rows "$rows" \
     --argjson v "$CLIENT_PROTOCOL" --argjson detach "$DETACH" --arg cwd "$CWD" \
-    '{args:$args, pty:true, cols:$cols, rows:$rows, v:$v, detach:($detach == 1)}
+    --argjson colormap "$COLOR_MAP" \
+    '{args:$args, pty:true, cols:$cols, rows:$rows, v:$v, detach:($detach == 1), colorMap:($colormap == 1)}
      + (if $cwd != "" then {cwd: $cwd} else {} end)')"
 
   # Global (not local): the EXIT trap below can fire after this function returns.
@@ -410,7 +414,8 @@ payload="$(jq -n -c \
   --argjson detach "$DETACH" \
   --argjson v "$CLIENT_PROTOCOL" \
   --argjson color "$COLOR" \
-  '{args: $args, detach: ($detach == 1), v: $v, color: ($color == 1)}
+  --argjson colormap "$COLOR_MAP" \
+  '{args: $args, detach: ($detach == 1), v: $v, color: ($color == 1), colorMap: ($colormap == 1)}
    + (if $cwd != "" then {cwd: $cwd} else {} end)
    + (if $timeout != "" then {timeout: ($timeout | tonumber)} else {} end)')"
 

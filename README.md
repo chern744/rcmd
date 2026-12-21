@@ -56,6 +56,7 @@ rcmd [options] <command> [args...]
 | `-d, --detach` | on disconnect, don't even send Ctrl+C — leave the process untouched |
 | `-P, --no-prompt` | don't print the working-directory prompt line |
 | `--color` / `--no-color` | force ANSI colour on/off (default: on in a terminal) |
+| `--no-color-map` | keep Termux's own palette instead of the Windows (Campbell) colours |
 | `--send <text>` | write a line to the stdin of the process running in the session |
 | `--interrupt` | send Ctrl+C to the process in the session (soft: cleanup can run) |
 | `--kill` | stop the process running in the session now (whole process tree) |
@@ -167,7 +168,7 @@ rcmd --ps                       # what is running right now
 rcmd --kill                     # stop it (whole tree)
 ```
 
-### Colour (ANSI) in Termux
+### Colour (ANSI) in Termux — Windows console palette
 
 The remote program's stdout is a pipe, so tools normally disable colour.
 The bridge turns it back on, and Termux renders the escape codes directly:
@@ -177,6 +178,37 @@ rcmd npm run build         # coloured, like in a local terminal
 rcmd git status            # coloured
 rcmd --no-color npm run build   # plain (also automatic when piping)
 ```
+
+ANSI only carries palette *indices* (e.g. "red" = 31), so a terminal renders
+them with its own colours. To make Termux look like the Windows console, the
+bridge rewrites those codes into the Windows 10/11 console (**Campbell**)
+palette as truecolour RGB — so `git status` red here is `#C50F1F`, not Termux's
+default red:
+
+| ANSI | Windows console | ANSI | Windows console |
+|---|---|---|---|
+| black | `#0C0C0C` | bright black | `#767676` |
+| red | `#C50F1F` | bright red | `#E74856` |
+| green | `#13A10E` | bright green | `#16C60C` |
+| yellow | `#C19C00` | bright yellow | `#F9F1A5` |
+| blue | `#0037DA` | bright blue | `#3B78FF` |
+| magenta | `#881798` | bright magenta | `#B4009E` |
+| cyan | `#3A96DD` | bright cyan | `#61D6D6` |
+| white | `#CCCCCC` | bright white | `#F2F2F2` |
+
+* Foreground (`30–37`, `90–97`), background (`40–47`, `100–107`) and the low
+  256-colour indices (`38;5;0–15`, `48;5;0–15`) are mapped. Higher
+  256-colour / truecolour values are passed through unchanged.
+* Bold, underline, cursor movement, resize and window-title sequences are left
+  alone — only colour parameters are rewritten.
+* `--no-color-map` keeps the terminal's own palette (raw ANSI, e.g. if you
+  prefer Termux's theme); `RCMD_COLOR_MAP` isn't needed — it's a per-command flag.
+* "Default" foreground/background (`39`/`49`, reset) still means *your*
+  terminal default, so the Termux background stays as you configured it.
+* When colour is off (`--no-color`, or piped output) the escape sequences are
+  **stripped**, so redirected files never contain ANSI junk.
+* An escape sequence split across two output chunks is handled (the bridge
+  holds the incomplete tail until the rest arrives).
 
 Variables set for the remote process when colour is on:
 
