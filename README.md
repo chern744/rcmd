@@ -51,7 +51,7 @@ rcmd [options] <command> [args...]
 |---|---|
 | `-C, --cwd <dir>` | change the laptop working directory first (persists) |
 | `-t, --timeout <sec>` | after N seconds send Ctrl+C and keep waiting (default: **no timeout at all**) |
-| `-s, --session <id>` | separate cwd/env state (default `default`) |
+| `-s, --session <id>` | separate cwd/env state (default `default`; a busy session auto-spills to `<id>-2`, …) |
 | `-i, --interactive` | open an interactive console (PowerShell) in a real pseudo-terminal |
 | `-d, --detach` | on disconnect, don't even send Ctrl+C — leave the process untouched |
 | `-P, --no-prompt` | don't print the working-directory prompt line |
@@ -314,7 +314,12 @@ rcmd "dir /b | findstr .txt"
   program directly (`rcmd npm -v`, `rcmd dir`).
 * Commands run without a shell, so shell syntax only works in the
   single-quoted form shown above.
-* One running process per session at a time; starting another replaces it.
+* One running process per session at a time. If you start another command while
+  the session is still busy, it **spills over into a sibling session**
+  automatically (`default-2`, `default-3`, …), starting as a copy of the busy
+  session's cwd and env — the running process is left untouched. A free
+  sibling is reused, so `cd`/`export` there stick; `rcmd --ps` shows them, and
+  `rcmd -s default-2 --kill` stops one.
 
 ## Protocol (for scripting)
 
