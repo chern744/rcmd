@@ -1,6 +1,10 @@
 # rcmd
 
-Run commands on your laptop from Termux, over a Cloudflare tunnel.
+Run commands on your laptop from Termux over a Cloudflare tunnel.
+
+```
+Termux:  rcmd node -v        ->  https://rcmd.proksycloud.stream  ->  laptop runs `node -v`
+```
 
 ## Install (Termux)
 
@@ -12,27 +16,49 @@ cd ~/rcmd
 bash install.sh
 ```
 
-## One-time setup
+`install.sh` puts `rcmd` (and a `rcmd-token` symlink) into `$PREFIX/bin`.
 
-Get the security token from your laptop (it's in the `rcmd` folder there,
-in `secret.json`), then:
+## One-time setup: security token
+
+The laptop side requires a security token on every request. On the laptop,
+open `secret.json` in the `rcmd` folder and copy the `token` value, then in
+Termux:
 
 ```bash
 rcmd-token <your-security-token>
 ```
 
+The token is stored at `~/.config/rcmd/config.json` (mode 600). To change it
+later, run `rcmd-token` again.
+
 ## Usage
 
 ```bash
 rcmd node -v
-rcmd ls -la
-rcmd python3 --version
+rcmd git --version
+rcmd python --version
+rcmd node -e "console.log('hello')"
 ```
 
-Output and exit code come back from the laptop.
+* The command runs directly on the laptop (no shell), and Termux receives the
+  stdout/stderr and the exit code.
+* `rcmd something` exits with the laptop command's exit code.
+* No security token / wrong token -> `invalid security token` (HTTP 401).
 
-## Notes
+## Limits
 
-- Commands run directly on the laptop (no shell wrappers like `cmd /c` are allowed).
-- Output is capped at ~1 MB and a 120 s timeout is enforced per command.
-- The tunnel URL is fixed: `https://rcmd.proksycloud.stream`
+* 120 s timeout per command (the process is killed after that).
+* Output capped at about 1 MB per stream; `truncated: true` in the response
+  when hit.
+* Shell wrappers (`cmd`, `powershell`, `wscript`, `mshta`, `reg`, ...) are
+  rejected by the server — pass the program and its arguments directly.
+
+## Security notes
+
+* The tunnel is public (`https://rcmd.proksycloud.stream`), but every request
+  must carry `X-RCMD-TOKEN`; the server compares it in constant time and
+  rejects anything else with 401.
+* No credentials live in this repo. The token is generated on the laptop and
+  stored only there (`secret.json`) and in Termux (`~/.config/rcmd/config.json`).
+* Keep the token private: it is equivalent to remote command access to the
+  laptop.
