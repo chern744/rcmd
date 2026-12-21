@@ -28,7 +28,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.4.0"
+CLIENT_VERSION="3.5.0"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }

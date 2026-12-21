@@ -147,26 +147,34 @@ questions while doing it:
 
 | What you do | What happens |
 |---|---|
-| `Ctrl+C` in `rcmd some-script` | Ctrl+C is sent to the process; rcmd **keeps streaming**. Type a line + Enter and it goes to the process's stdin, so you can answer `Remove artifacts? [y/N]`. The command ends with the script's own exit code. |
+| `Ctrl+C` in `rcmd some-script` | a real **SIGINT** reaches the script, so its cleanup handler runs; rcmd **keeps streaming**. Type a line + Enter and it goes to the script's stdin, so you can answer `Remove artifacts? [y/N]`. The command ends with the script's own exit code. |
 | `Ctrl+C` a second time | force stop: the whole process tree is killed (`--kill` does the same from another tab) |
 | connection drops / you close Termux | the process is **left running** (never killed) — use `rcmd --ps` to see it, `rcmd --kill` to stop it |
 | `rcmd --interrupt` (other tab) | soft Ctrl+C, like pressing Ctrl+C there |
 | `rcmd --kill` | hard stop, whole tree (`cmd.exe` → `npm.cmd` → `node`) |
 | `-t 3` timeout reached | Ctrl+C is sent, then it keeps waiting for the process to finish |
 
-Ctrl+C can only be *delivered* to a process that has a console: use
-`rcmd -i` for scripts that need interrupting, prompts and full-screen
-programs. For a plain (piped) process the bridge says so, keeps it running,
-and you can still answer its prompts by typing (`stdin` is forwarded) or stop
-it with a second Ctrl+C / `--kill`.
+That works for **both** modes:
+
+* `rcmd <cmd>` — output stays a *pipe* (batch semantics: no pagers, no
+  wrapping, no progress-bar TTY changes), but the child is started inside
+  `console_host.py`, which gives it a **hidden console**. That console is what
+  lets the bridge deliver Ctrl+C (`CTRL_C_EVENT` → Node/Python SIGINT) to an
+  ordinary command. `process.stdout.isTTY` is still false.
+* `rcmd -i` — a real pseudo-console (ConPTY), where Ctrl+C, prompts,
+  arrows and full-screen programs work like a local terminal.
 
 ```bash
 rcmd npm run build              # runs until done — no 120 s cut-off
 rcmd -t 600 npm run build       # optional: Ctrl+C at 10 min, waits for cleanup
-rcmd -i                         # console: Ctrl+C reaches the program itself
+rcmd -i                         # console: full TTY semantics
 rcmd --ps                       # what is running right now
 rcmd --kill                     # stop it (whole tree)
 ```
+
+A script with no SIGINT handler simply exits on Ctrl+C, as it would locally
+(Node exits with 130); a script that *does* handle it can prompt and wait for
+your answer.
 
 ### Colour (ANSI) in Termux — Windows console palette
 
@@ -351,7 +359,7 @@ Run `rcmd --version` to compare the two sides; a mismatch prints a warning.
 | `invalid security token` + `Hint: re-run rcmd-token <token>` | token mismatch | copy the token from `secret.json` on the laptop, run `rcmd-token <token>` |
 | `config … is not valid JSON` | `~/.config/rcmd/config.json` corrupted | `rcmd-token <token>` again |
 | `jq: parse error: Invalid numeric literal at line 1, column 6` | **stale client**: an old `rcmd` trying to parse a non-JSON reply | `cd ~/rcmd && git pull && bash install.sh` |
-| `this process has no console, so Ctrl+C cannot be delivered to it` | a piped process (not `rcmd -i`) has no console to receive Ctrl+C | it keeps running; answer its prompts by typing, or use `--kill` |
+| `Ctrl+C could not be delivered to this process` | the child was started without the console host (non-Windows, or the host failed to start) | it keeps running; answer its prompts by typing, or use `--kill` |
 | `unknown error` repeated | stale pre-streaming client | same as above |
 | `warning: the laptop bridge is older than this client` | client newer than the bridge | restart the bridge on the laptop |
 
@@ -364,6 +372,7 @@ unreachable or the token is rejected.
 |---|---|
 | `server.js` | the bridge — streams NDJSON, runs commands, `127.0.0.1:8689` |
 | `pty_host.py` | ConPTY helper for `rcmd -i` (needs `pywinpty`) |
+| `console_host.py` | gives piped commands a hidden console so SIGINT/Ctrl+C reaches them |
 | `supervisor.js` | restarts the bridge if it exits (backs off 1→10 s) |
 | `start-bridge.bat` | starts the supervised bridge detached, logs to `rcmd-bridge.log` |
 | `run-tunnel.bat` | `start-bridge.bat` + `cloudflared tunnel run` |
