@@ -3,7 +3,7 @@
 Run commands on your laptop from Termux over a Cloudflare tunnel.
 
 ```
-Termux:  rcmd node -v        ->  https://rcmd.proksycloud.stream  ->  laptop runs `node -v`
+Termux:  rcmd npm -v   ->  https://rcmd.proksycloud.stream  ->  laptop runs `npm -v`
 ```
 
 ## Install (Termux)
@@ -34,24 +34,73 @@ later, run `rcmd-token` again.
 ## Usage
 
 ```bash
-rcmd node -v
-rcmd git --version
-rcmd python --version
-rcmd node -e "console.log('hello')"
+rcmd [options] <command> [args...]
 ```
 
-* The command runs directly on the laptop (no shell), and Termux receives the
-  stdout/stderr and the exit code.
-* `rcmd something` exits with the laptop command's exit code.
-* No security token / wrong token -> `invalid security token` (HTTP 401).
+| Option | Meaning |
+|---|---|
+| `-C, --cwd <dir>` | change the laptop working directory first (persists) |
+| `-t, --timeout <sec>` | per-command timeout, default 120, max 600 |
+| `-s, --session <id>` | separate cwd/env state (default `default`) |
+| `-h, --help` | usage |
+
+### Working directory
+
+`cd` is a builtin on the laptop and **persists between commands**:
+
+```bash
+rcmd cd D:/projects/myapp
+rcmd pwd            # D:\projects\myapp
+rcmd npm run build  # runs inside D:\projects\myapp
+rcmd cd ..          # parent dir
+rcmd cd             # back to home
+rcmd cd ~/notes     # ~ expands to home
+```
+
+`rcmd -C D:/projects/myapp npm -v` does the same in one shot.
+
+### Commands that just work
+
+```bash
+rcmd node -v          # executables on PATH (.exe)
+rcmd npm -v           # .cmd / .bat shims (npm, npx, tsc, yarn, ...)
+rcmd npm run build    # npm scripts, exit code comes back
+rcmd python -c "print('hi')"
+rcmd git status
+rcmd where npm        # cmd builtins: dir, type, echo, mkdir, del, copy,
+rcmd dir /b           #   move, ren, where, find, findstr, tree, attrib, ...
+rcmd type notes.txt
+```
+
+### Environment
+
+```bash
+rcmd export NODE_ENV=production   # persists for the session
+rcmd export                       # list session vars
+rcmd unset NODE_ENV
+```
+
+### Shell lines
+
+Pass the whole line as one argument to use cmd syntax (`&&`, pipes,
+redirection). Chained commands run in order and stop on the first failure:
+
+```bash
+rcmd "dir /b"
+rcmd "echo hello > out.txt"
+rcmd "mkdir sub && dir /b sub"
+rcmd "dir /b | findstr .txt"
+```
 
 ## Limits
 
-* 120 s timeout per command (the process is killed after that).
-* Output capped at about 1 MB per stream; `truncated: true` in the response
-  when hit.
-* Shell wrappers (`cmd`, `powershell`, `wscript`, `mshta`, `reg`, ...) are
-  rejected by the server — pass the program and its arguments directly.
+* 120 s timeout per command by default (`-t` to change, max 600 s); the
+  process is killed and you get a `[rcmd] killed` note on stderr.
+* Output capped at about 1 MB per stream.
+* `cmd` / `powershell` are rejected as the first word by design — call the
+  program directly (`rcmd npm -v`, `rcmd dir`) instead of wrapping it.
+* Commands run without a shell, so shell syntax only works in the
+  single-quoted form shown above.
 
 ## Security notes
 
