@@ -28,7 +28,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.1.0"
+CLIENT_VERSION="3.2.0"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
@@ -46,6 +46,8 @@ Options:
   -s, --session <id>    separate cwd/env session (default "default")
   -d, --detach          keep the process running on the laptop if you Ctrl-C
   -P, --no-prompt       don't print the working directory prompt line
+  -i, --interactive     open an interactive console (PowerShell) in a real
+                        pseudo-terminal: keys, Ctrl+C, arrows, resize, colours
       --color           force ANSI colour on (default: on when stdout is a terminal)
       --no-color        force ANSI colour off (e.g. when piping to a file)
       --send <text>     write a line to stdin of the process running in the session
@@ -80,7 +82,7 @@ fi
 
 # Options -------------------------------------------------------------------
 CWD=""; TIMEOUT=""; SESSION=""; SEND=""; HAS_SEND=0
-DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0; DO_KILL=0; COLOR=""
+DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0; DO_KILL=0; COLOR=""; INTERACTIVE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -92,6 +94,7 @@ while [[ $# -gt 0 ]]; do
     -P|--no-prompt) SHOW_PROMPT=0; shift ;;
     --color)      COLOR=1; shift ;;
     --no-color)   COLOR=0; shift ;;
+    -i|--interactive) INTERACTIVE=1; shift ;;
     --kill)       DO_KILL=1; shift ;;
     -V|--version) SHOW_VERSION=1; shift ;;
     -h|--help)    usage; exit 0 ;;
@@ -209,6 +212,138 @@ if [[ $HAS_SEND -eq 1 ]]; then
   printf '%s\n' "$msg" >&2
   [[ "$msg" == *"invalid security token"* ]] && echo "Hint: re-run rcmd-token <token>" >&2
   exit 1
+fi
+
+# ---------------------------------------------------------------------------
+# Interactive mode: a real console (ConPTY) on the laptop, raw terminal on
+# Termux. Output streams in the foreground; keystrokes go out over a keep-alive
+# TLS connection (one request per key batch) so typing feels immediate.
+# ---------------------------------------------------------------------------
+_rcmd_restore() { [[ -n "${RCMD_SAVED_TTY:-}" ]] && stty "$RCMD_SAVED_TTY" 2>/dev/null || true; }
+
+run_interactive() {
+  [[ -t 0 && -t 1 ]] || die "--interactive needs a terminal (run it directly in Termux, not piped)"
+  command -v stty >/dev/null 2>&1 || die "stty not found. Install: pkg install coreutils"
+  (( $# )) || set -- powershell.exe -NoLogo
+
+  local rows=30 cols=120
+  read -r rows cols < <(stty size 2>/dev/null) || true
+  [[ "${rows:-}" =~ ^[0-9]+$ && "${cols:-}" =~ ^[0-9]+$ ]] || { rows=30; cols=120; }
+
+  local args_json payload
+  args_json="$(printf '%s\0' "$@" | tr '\0' '\n' | jq -R -s -c 'split("\n") | map(select(length > 0))')"
+  payload="$(jq -n -c --argjson args "$args_json" --argjson cols "$cols" --argjson rows "$rows" \
+    --argjson v "$CLIENT_PROTOCOL" --argjson detach "$DETACH" \
+    '{args:$args, pty:true, cols:$cols, rows:$rows, v:$v, detach:($detach == 1)}')"
+
+  # Global (not local): the EXIT trap below can fire after this function returns.
+  RCMD_SAVED_TTY="$(stty -g)"
+  trap _rcmd_restore EXIT
+
+  local run_session="${SESSION:-default}"
+  local mark="/tmp/rcmd-closed.$$"
+
+  stty raw -echo
+
+  # ---- input pump (background) ------------------------------------------
+  # A background subshell would normally get /dev/null as stdin; keep the
+  # terminal on fd 9 and hand that to the reader (bash's async rule applies
+  # "before any explicit redirection", so this survives).
+  exec 9<&0
+  (
+    trap '' PIPE INT TERM
+    tls_host="${BASE_URL#https://}"; tls_host="${tls_host%%/*}"
+    in_pid=""; in_fd=""; use_tls=0
+    [[ "$BASE_URL" == https://* ]] && command -v openssl >/dev/null 2>&1 && use_tls=1
+
+    open_channel() {
+      (( in_pid )) && kill -0 "$in_pid" 2>/dev/null && return 0
+      (( use_tls )) || return 0
+      coproc RCMDIN { openssl s_client -quiet -connect "$tls_host:443" -servername "$tls_host" 2>/dev/null | cat >/dev/null; }
+      in_pid=$RCMDIN_PID
+      in_fd=${RCMDIN[1]:-}
+      sleep 0.25
+    }
+
+    # Write one HTTP request straight to the keep-alive connection. Built with
+    # printf -v (not $(...)) so the trailing CRLF of the header is not stripped.
+    send_tls() {
+      local body="$1" n="$2"
+      printf -v hdr 'POST /input HTTP/1.1\r\nHost: %s\r\nX-RCMD-TOKEN: %s\r\nX-RCMD-SESSION: %s\r\nContent-Type: application/octet-stream\r\nContent-Length: %s\r\nConnection: keep-alive\r\n\r\n' \
+        "$tls_host" "$TOKEN" "$run_session" "$n"
+      printf '%s' "$hdr" >&"$in_fd" 2>/dev/null || return 1
+      printf '%s' "$body" >&"$in_fd" 2>/dev/null || return 1
+      return 0
+    }
+
+    send_chunk() {
+      local body="$1" n
+      n="$(LC_ALL=C; printf '%s' "$body" | wc -c | tr -d ' ')"
+      if (( use_tls )) && open_channel && [[ -n "$in_fd" ]]; then
+        send_tls "$body" "$n" && return 0
+        in_pid=""; in_fd=""                     # connection died -> reconnect and retry
+        open_channel
+        send_tls "$body" "$n" && return 0
+      fi
+      # fallback: one small request per keystroke batch
+      printf '%s' "$body" | curl -s -o /dev/null -m 10 -X POST "$BASE_URL/input" \
+        "${auth_headers[@]}" --data-binary @- 2>/dev/null
+    }
+
+    resize_frame() {
+      local r c sz
+      sz="$(stty size 2>/dev/null)" || return 0
+      r="${sz%% *}"; c="${sz##* }"
+      [[ "$r" =~ ^[0-9]+$ && "$c" =~ ^[0-9]+$ ]] || return 0
+      send_chunk "$(printf '\033]9;rcmd-resize;%s;%s\007' "$c" "$r")"
+    }
+    trap resize_frame WINCH
+
+    while IFS= read -rsn1 ch; do
+      chunk="$ch"
+      while IFS= read -rsn1 -t 0.01 ch2; do chunk+="$ch2"; done
+      if [[ "$chunk" == *$'\x1d'* ]]; then        # Ctrl+] : leave and close the console
+        # (the terminal may batch it with escape-sequence replies)
+        : > "$mark"
+        curl -s -o /dev/null -m 5 -X POST "$BASE_URL/kill" "${auth_headers[@]}" \
+          --data-binary "$(jq -n -c --arg s "$run_session" '{session:$s}')" 2>/dev/null
+        exit 0
+      fi
+      send_chunk "$chunk"
+    done
+  ) <&9 &
+  local in_reader=$!
+  exec 9<&-
+
+  # ---- output stream (foreground) ---------------------------------------
+  curl -s -N -X POST "$BASE_URL/run" "${auth_headers[@]}" --no-buffer --data-binary "$payload" 2>/dev/null |
+    jq -R -r --unbuffered '
+      . as $line | ($line | try fromjson catch null) as $o
+      | if $o == null then ["raw", ($line | @base64), ""]
+        elif $o.type != null then [$o.type, (($o.data // $o.error // $o.cwd // "") | @base64), (($o.code // 0) | tostring)]
+        elif $o.ok == false then ["error", (($o.error // "unknown error") | @base64), "1"]
+        else ["legacy-out", (($o.stdout // "") | @base64), ""],
+             ["legacy-err", (($o.stderr // "") | @base64), (($o.code // 0) | tostring)]
+        end | @tsv' 2>/dev/null |
+    while IFS=$'\t' read -r etype edata ecode; do
+      case "$etype" in
+        stdout|stderr|legacy-out|legacy-err) printf '%s' "$edata" | base64 -d ;;
+        error)  printf '\nrcmd: %s\n' "$(printf '%s' "$edata" | base64 -d 2>/dev/null)" ;;
+        end)    break ;;
+      esac
+    done
+
+  kill "$in_reader" 2>/dev/null || true
+  wait "$in_reader" 2>/dev/null || true
+  _rcmd_restore
+  if [[ -f "$mark" ]]; then rm -f "$mark"; echo "rcmd: console closed" >&2
+  else echo "rcmd: console ended" >&2; fi
+  return 0
+}
+
+if [[ $INTERACTIVE -eq 1 ]]; then
+  run_interactive "$@"
+  exit $?
 fi
 
 [[ $# -gt 0 ]] || { usage; exit 1; }

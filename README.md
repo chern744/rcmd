@@ -52,6 +52,7 @@ rcmd [options] <command> [args...]
 | `-C, --cwd <dir>` | change the laptop working directory first (persists) |
 | `-t, --timeout <sec>` | per-command timeout; `0` = no limit (default 120, max 600) |
 | `-s, --session <id>` | separate cwd/env state (default `default`) |
+| `-i, --interactive` | open an interactive console (PowerShell) in a real pseudo-terminal |
 | `-d, --detach` | keep the process running on the laptop if you Ctrl-C |
 | `-P, --no-prompt` | don't print the working-directory prompt line |
 | `--color` / `--no-color` | force ANSI colour on/off (default: on in a terminal) |
@@ -92,6 +93,44 @@ rcmd -t 0 npm run dev        # streams until you press Ctrl-C
 * `-t 0` removes the 120 s default timeout.
 * A `{"type":"ping"}` event is sent every 15 s to keep the tunnel connection
   alive during quiet periods.
+
+### Interactive console (PowerShell)
+
+`rcmd -i` gives you a real terminal on the laptop — PowerShell inside a Windows
+pseudo-console (ConPTY). Your keystrokes go to it, so everything that needs a
+TTY works:
+
+```bash
+rcmd -i                     # PowerShell, starting in the session's directory
+rcmd -i cmd                 # or any other program: cmd, bash, node, python, ...
+rcmd -i -s dev              # its own session (separate cwd/env)
+```
+
+| Key | Effect |
+|---|---|
+| `Ctrl+C` | cancels the running command; PowerShell prompt returns — the session stays alive |
+| `Ctrl+]` | closes the console and leaves (stops it on the laptop) |
+| `exit` | same as `Ctrl+]` |
+| arrows, Tab, F7, PgUp, resize | all work normally |
+
+Colours come through as ANSI (PowerShell's own red/yellow/cyan, PSReadLine
+syntax highlighting, `ls` colours), and the console follows the size of your
+Termux window — resize the phone and the remote console is resized too.
+
+How it works and what it needs:
+
+* Laptop: `python` with **pywinpty** (`python -m pip install pywinpty`) — it
+  already runs here. The bridge spawns `pty_host.py`, which owns the ConPTY.
+* Termux: `openssl` (from `pkg install openssl-tool`) is used to keep one TLS
+  connection for keystrokes, so a key batch costs one round trip instead of a
+  fresh handshake. Without it, the client falls back to a small request per
+  key batch — still works, just slower.
+* Output streams as before (NDJSON over the tunnel), so it works through
+  Cloudflare without WebSockets.
+
+The other features keep working in the same session: `rcmd --send "text"`
+writes to the console's stdin, `rcmd --kill` stops it from another tab, and
+`rcmd -s <id>` sessions are independent.
 
 ### Stopping a process (Ctrl-C)
 
@@ -232,6 +271,15 @@ version/protocol and what is running.
 `POST /run` accepts `"color": true|false` (or omit for auto) alongside `args`,
 `cwd`, `timeout`, `detach`, `session` and `v`.
 
+For an interactive console, `POST /run` also takes `"pty": true` plus `cols`
+and `rows`; the output stream then carries the console's raw VT output, and
+keystrokes are sent to `POST /input` with the raw bytes as the request body
+(`Content-Type: application/octet-stream`). `{"type":"stdout"}` chunks may be
+printed as-is — they are already terminal output.
+
+A resize is passed the same way as a control frame in the input stream:
+`ESC ] 9 ; rcmd-resize ; <cols> ; <rows> BEL`.
+
 ### Client/server compatibility
 
 The client sends `"v": 2` with every run request.
@@ -264,6 +312,7 @@ unreachable or the token is rejected.
 | File | Role |
 |---|---|
 | `server.js` | the bridge — streams NDJSON, runs commands, `127.0.0.1:8689` |
+| `pty_host.py` | ConPTY helper for `rcmd -i` (needs `pywinpty`) |
 | `supervisor.js` | restarts the bridge if it exits (backs off 1→10 s) |
 | `start-bridge.bat` | starts the supervised bridge detached, logs to `rcmd-bridge.log` |
 | `run-tunnel.bat` | `start-bridge.bat` + `cloudflared tunnel run` |
