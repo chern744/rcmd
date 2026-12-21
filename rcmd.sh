@@ -28,7 +28,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.5.0"
+CLIENT_VERSION="3.6.0"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
@@ -301,7 +301,9 @@ run_interactive() {
   # "before any explicit redirection", so this survives).
   exec 9<&0
   (
-    trap '' PIPE INT TERM
+    # Ignore Ctrl+C / broken pipe in the key pump, but stay killable with
+    # SIGTERM so the cleanup below (`kill` + `wait`) finishes.
+    trap '' PIPE INT
     tls_host="${BASE_URL#https://}"; tls_host="${tls_host%%/*}"
     in_pid=""; in_fd=""; use_tls=0
     [[ "$BASE_URL" == https://* ]] && command -v openssl >/dev/null 2>&1 && use_tls=1
@@ -391,9 +393,8 @@ run_interactive() {
 
   kill "$in_reader" 2>/dev/null || true
   wait "$in_reader" 2>/dev/null || true
+  rm -f "$mark"
   _rcmd_restore
-  if [[ -f "$mark" ]]; then rm -f "$mark"; echo "rcmd: console closed" >&2
-  else echo "rcmd: console ended" >&2; fi
   return 0
 }
 
@@ -441,9 +442,10 @@ forward_stdin() {
   done
 }
 
-# Ctrl+C does what it does in a terminal: it sends Ctrl+C to the process and
-# keeps watching, so the script can run its cleanup (which may still ask for
-# input). A second Ctrl+C stops it outright.
+# Ctrl+C behaves like it does in a terminal: it interrupts the process and the
+# flow keeps watching, so the script can clean up (and ask questions - typed
+# lines go to its stdin). A second Ctrl+C stops it outright. Nothing is printed
+# by rcmd itself: only the process's own output appears.
 on_int() {
   if [[ $interrupt_sent -eq 0 ]]; then
     interrupt_sent=1
@@ -452,15 +454,10 @@ on_int() {
     curl -s -o "$tmpi" -m 10 -X POST "$BASE_URL/interrupt" "${auth_headers[@]}" \
       --data-binary "$(jq -n -c --arg s "$SESSION" '{session: $s}')" 2>/dev/null
     ok="$(jq -r '.ok // false' "$tmpi" 2>/dev/null)"
-    echo >&2
-    if [[ "$ok" == "true" ]]; then
-      echo "rcmd: Ctrl+C sent — the process is still running so its cleanup can finish." >&2
-    else
-      printf 'rcmd: %s\n' "$(jq -r '.error // "could not reach the bridge"' "$tmpi" 2>/dev/null)" >&2
-      echo "rcmd: the process is still running." >&2
+    if [[ "$ok" != "true" ]]; then        # only report an actual failure
+      printf '\nrcmd: %s\n' "$(jq -r '.error // "could not reach the bridge"' "$tmpi" 2>/dev/null)" >&2
     fi
     rm -f "$tmpi"
-    echo "rcmd: type a line + Enter to answer its stdin prompt; Ctrl+C again stops it now." >&2
     if [[ -t 0 && -z "$stdin_fwd" ]]; then
       # background jobs get /dev/null as stdin: hand over the terminal on fd 9
       exec 9<&0
@@ -472,15 +469,11 @@ on_int() {
   fi
   curl -s -m 5 -X POST "$BASE_URL/kill" "${auth_headers[@]}" \
     --data-binary "$(jq -n -c --arg s "$SESSION" '{session: $s}')" >/dev/null 2>&1
-  printf '\nrcmd: stopped the process on the laptop\n' >&2
   exit 130
 }
 # TERM (e.g. `timeout`, closing the terminal): stop watching but leave the
-# process alone, so cleanup can still finish.
-on_term() {
-  printf '\nrcmd: left the process running on the laptop (stop it with: rcmd --kill)\n' >&2
-  exit 130
-}
+# process alone, so cleanup can still finish. Silent, like closing a terminal.
+on_term() { exit 130; }
 trap on_int INT
 trap on_term TERM
 

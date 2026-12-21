@@ -176,6 +176,11 @@ A script with no SIGINT handler simply exits on Ctrl+C, as it would locally
 (Node exits with 130); a script that *does* handle it can prompt and wait for
 your answer.
 
+rcmd adds no chatter of its own around this: pressing Ctrl+C shows only what
+the script itself prints (its cleanup prompt, for example) and exits with the
+script's code. An `rcmd:` line appears only if Ctrl+C genuinely could not be
+delivered. `rcmd -i` sessions close silently too.
+
 ### Colour (ANSI) in Termux — Windows console palette
 
 The remote program's stdout is a pipe, so tools normally disable colour.
