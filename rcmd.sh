@@ -9,7 +9,9 @@
 #          -s, --session <id>    separate working dir / env state (default "default")
 #          -d, --detach          keep the process running if you Ctrl-C
 #          -P, --no-prompt       don't print the working directory line
+#          --color/--no-color    force ANSI colour on/off (default: on in a terminal)
 #          --send <text>         write a line to the process running in the session
+#          --kill                stop the process running in the session
 #          -h, --help
 #
 # Output is streamed live, so long-running processes (dev servers, watchers,
@@ -26,7 +28,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.0.1"
+CLIENT_VERSION="3.1.0"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
@@ -44,7 +46,10 @@ Options:
   -s, --session <id>    separate cwd/env session (default "default")
   -d, --detach          keep the process running on the laptop if you Ctrl-C
   -P, --no-prompt       don't print the working directory prompt line
+      --color           force ANSI colour on (default: on when stdout is a terminal)
+      --no-color        force ANSI colour off (e.g. when piping to a file)
       --send <text>     write a line to stdin of the process running in the session
+      --kill            stop the process running in the session (whole process tree)
   -h, --help
 
 The working directory of each call is printed first as a prompt, e.g.  D:\proj>
@@ -75,7 +80,7 @@ fi
 
 # Options -------------------------------------------------------------------
 CWD=""; TIMEOUT=""; SESSION=""; SEND=""; HAS_SEND=0
-DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0
+DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0; DO_KILL=0; COLOR=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -85,6 +90,9 @@ while [[ $# -gt 0 ]]; do
     --send)       [[ -n "${2:-}" ]] || die "--send needs text";      SEND="$2"; HAS_SEND=1; shift 2 ;;
     -d|--detach)  DETACH=1; shift ;;
     -P|--no-prompt) SHOW_PROMPT=0; shift ;;
+    --color)      COLOR=1; shift ;;
+    --no-color)   COLOR=0; shift ;;
+    --kill)       DO_KILL=1; shift ;;
     -V|--version) SHOW_VERSION=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; break ;;
@@ -123,6 +131,33 @@ bridge_down_msg() {
 
 auth_headers=(-H "Content-Type: application/json" -H "X-RCMD-TOKEN: $TOKEN")
 [[ -n "$SESSION" ]] && auth_headers+=(-H "X-RCMD-SESSION: $SESSION")
+
+# Colour: force in a terminal, off when piping, unless told otherwise.
+if [[ -z "$COLOR" ]]; then
+  if [[ -t 1 ]]; then COLOR=1; else COLOR=0; fi
+fi
+
+# --kill: stop the process running in the session (whole process tree) ------
+if [[ $DO_KILL -eq 1 ]]; then
+  payload="$(jq -n -c --arg session "$SESSION" '{session: $session}')"
+  tmpf="$(mktemp 2>/dev/null || echo "/tmp/rcmd-kill.$$")"
+  http="$(curl -s -o "$tmpf" -w '%{http_code}' -X POST "$BASE_URL/kill" "${auth_headers[@]}" \
+    --data-binary "$payload" 2>/dev/null || true)"
+  http="${http: -3}"; [[ -z "$http" ]] && http="000"
+  if ! jq -e . "$tmpf" >/dev/null 2>&1; then
+    bridge_down_msg "$http" "$(cat "$tmpf" 2>/dev/null)"
+    rm -f "$tmpf"; exit 1
+  fi
+  if [[ "$(jq -r '.ok // false' "$tmpf")" == "true" ]]; then
+    printf 'stopped: %s (session %s)\n' "$(jq -r '.killed | join(" ")' "$tmpf")" \
+      "$(jq -r '.session // "default"' "$tmpf")" >&2
+    rm -f "$tmpf"; exit 0
+  fi
+  msg="$(jq -r '.error // "unknown error"' "$tmpf")"
+  rm -f "$tmpf"
+  printf '%s\n' "$msg" >&2
+  exit 1
+fi
 
 # Decode $1 to stdout/stderr without command substitution (which would strip newlines).
 b64out() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
@@ -187,12 +222,27 @@ payload="$(jq -n -c \
   --arg timeout "$TIMEOUT" \
   --argjson detach "$DETACH" \
   --argjson v "$CLIENT_PROTOCOL" \
-  '{args: $args, detach: ($detach == 1), v: $v}
+  --argjson color "$COLOR" \
+  '{args: $args, detach: ($detach == 1), v: $v, color: ($color == 1)}
    + (if $cwd != "" then {cwd: $cwd} else {} end)
    + (if $timeout != "" then {timeout: ($timeout | tonumber)} else {} end)')"
 
 statusfile="$(mktemp 2>/dev/null || echo "/tmp/rcmd-status.$$")"
 trap 'rm -f "$statusfile"' EXIT
+
+# Ctrl-C: stop the process on the laptop (whole tree) and exit cleanly.
+on_int() {
+  printf '\n' >&2
+  if [[ $DETACH -eq 0 ]]; then
+    curl -s -m 5 -X POST "$BASE_URL/kill" "${auth_headers[@]}" \
+      --data-binary "$(jq -n -c --arg s "$SESSION" '{session: $s}')" >/dev/null 2>&1
+    echo "rcmd: stopped the process on the laptop" >&2
+  else
+    echo "rcmd: detached - the process keeps running on the laptop (stop it with: rcmd --kill$([[ -n "$SESSION" ]] && printf ' -s %s' "$SESSION"))" >&2
+  fi
+  exit 130
+}
+trap on_int INT TERM
 
 # Stream: one jq process turns NDJSON events into TSV  type <TAB> base64(data) <TAB> code
 code=0

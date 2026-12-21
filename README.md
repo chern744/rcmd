@@ -54,7 +54,9 @@ rcmd [options] <command> [args...]
 | `-s, --session <id>` | separate cwd/env state (default `default`) |
 | `-d, --detach` | keep the process running on the laptop if you Ctrl-C |
 | `-P, --no-prompt` | don't print the working-directory prompt line |
+| `--color` / `--no-color` | force ANSI colour on/off (default: on in a terminal) |
 | `--send <text>` | write a line to the stdin of the process running in the session |
+| `--kill` | stop the process running in the session (whole process tree) |
 | `-V, --version` | client + server version and protocol |
 | `-h, --help` | usage |
 
@@ -87,10 +89,57 @@ instead of hanging until they exit:
 rcmd -t 0 npm run dev        # streams until you press Ctrl-C
 ```
 
-* Ctrl-C stops the process on the laptop (unless `-d` / `--detach`).
 * `-t 0` removes the 120 s default timeout.
 * A `{"type":"ping"}` event is sent every 15 s to keep the tunnel connection
   alive during quiet periods.
+
+### Stopping a process (Ctrl-C)
+
+Ctrl-C in Termux stops the **whole process tree** on the laptop — including the
+child of a `.cmd` shim, e.g. `npm run dev` (`cmd.exe` → `npm.cmd` → `node`):
+
+```bash
+rcmd -t 0 npm run dev     # Ctrl-C here -> dev server dies on the laptop
+```
+
+How it works: on SIGINT the client calls `POST /kill`, and if the connection
+just drops the bridge notices the closed stream and kills the tree as well.
+
+If you detached (`-d`), the process keeps running and you stop it explicitly:
+
+```bash
+rcmd -d -t 0 npm run dev   # Ctrl-C leaves it running
+rcmd --kill                # stop it later (whole tree)
+```
+
+### Colour (ANSI) in Termux
+
+The remote program's stdout is a pipe, so tools normally disable colour.
+The bridge turns it back on, and Termux renders the escape codes directly:
+
+```bash
+rcmd npm run build         # coloured, like in a local terminal
+rcmd git status            # coloured
+rcmd --no-color npm run build   # plain (also automatic when piping)
+```
+
+Variables set for the remote process when colour is on:
+
+| Variable | Covers |
+|---|---|
+| `TERM=xterm-256color`, `COLORTERM=truecolor` | 256-colour and truecolour capability |
+| `FORCE_COLOR=1`, `CLICOLOR_FORCE=1`, `CLICOLOR=1` | chalk/ora/jest/mocha and most node + python tools |
+| `NPM_CONFIG_COLOR=always` | npm / npx (npm uses its own `color` config) |
+| `PY_COLORS=1` | pytest, rich |
+| `GIT_CONFIG_*` (`color.ui=always`) | git, without changing your config |
+
+Colour is on by default when stdout is a terminal and off when you pipe or
+redirect (`rcmd dir /b > out.txt`), so escape codes never end up in files.
+`--color` / `--no-color` override that, and `NO_COLOR=1` in the session
+(`rcmd export NO_COLOR=1`) always wins.
+
+Native Windows console colouring (the `cmd` builtin `dir`, `type`, …) uses the
+console API rather than ANSI escape codes, so those stay plain.
 
 ### Driving a running process
 
@@ -176,8 +225,12 @@ rcmd "dir /b | findstr .txt"
 {"type":"end","code":0,"cwd":"D:\\airl\\rcmd","ms":412,"truncated":false}
 ```
 
-`POST /stdin` with `{"data":"text\n"}` writes to the running process, and
-`GET /info` returns the session's cwd, version/protocol and what is running.
+`POST /stdin` with `{"data":"text\n"}` writes to the running process,
+`POST /kill` stops it (tree kill), and `GET /info` returns the session's cwd,
+version/protocol and what is running.
+
+`POST /run` accepts `"color": true|false` (or omit for auto) alongside `args`,
+`cwd`, `timeout`, `detach`, `session` and `v`.
 
 ### Client/server compatibility
 
