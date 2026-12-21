@@ -10,7 +10,7 @@ Termux:  rcmd npm -v   ->  https://rcmd.proksycloud.stream  ->  laptop runs `npm
 
 ```bash
 pkg update
-pkg install git curl jq
+pkg install git curl jq coreutils
 git clone https://github.com/chern744/rcmd ~/rcmd
 cd ~/rcmd
 bash install.sh
@@ -20,29 +20,77 @@ bash install.sh
 
 ## One-time setup: security token
 
-The laptop side requires a security token on every request. On the laptop,
-open `secret.json` in the `rcmd` folder and copy the `token` value, then in
-Termux:
+On the laptop, open `secret.json` in the `rcmd` folder and copy the `token`
+value, then in Termux:
 
 ```bash
 rcmd-token <your-security-token>
 ```
 
-The token is stored at `~/.config/rcmd/config.json` (mode 600). To change it
-later, run `rcmd-token` again.
+Stored at `~/.config/rcmd/config.json` (mode 600). Run `rcmd-token` again to
+change it.
 
 ## Usage
 
-```bash
+```
 rcmd [options] <command> [args...]
 ```
 
 | Option | Meaning |
 |---|---|
 | `-C, --cwd <dir>` | change the laptop working directory first (persists) |
-| `-t, --timeout <sec>` | per-command timeout, default 120, max 600 |
+| `-t, --timeout <sec>` | per-command timeout; `0` = no limit (default 120, max 600) |
 | `-s, --session <id>` | separate cwd/env state (default `default`) |
+| `-d, --detach` | keep the process running on the laptop if you Ctrl-C |
+| `-P, --no-prompt` | don't print the working-directory prompt line |
+| `--send <text>` | write a line to the stdin of the process running in the session |
 | `-h, --help` | usage |
+
+### Working directory is shown on every call
+
+Each call prints the laptop directory it ran in, as a prompt, on **stderr**
+(so stdout stays clean for piping):
+
+```console
+$ rcmd node -v
+D:\airl\rcmd> v26.12.1
+
+$ rcmd cd D:/projects/myapp
+D:\airl\rcmd> D:\projects\myapp
+
+$ rcmd pwd
+D:\projects\myapp> D:\projects\myapp
+```
+
+`-P` hides the prompt when you want raw output.
+
+### Output streams live
+
+Responses are streamed (NDJSON), so long-running processes report as they go
+instead of hanging until they exit:
+
+```bash
+rcmd -t 0 npm run dev        # streams until you press Ctrl-C
+```
+
+* Ctrl-C stops the process on the laptop (unless `-d` / `--detach`).
+* `-t 0` removes the 120 s default timeout.
+* A `{"type":"ping"}` event is sent every 15 s to keep the tunnel connection
+  alive during quiet periods.
+
+### Driving a running process
+
+Start something that reads stdin in one session, then talk to it from another
+Termux tab:
+
+```bash
+# tab 1
+rcmd -s dev -t 0 npm run dev
+
+# tab 2
+rcmd -s dev --send "rs"        # write a line to its stdin
+rcmd --send "..."              # default session
+```
 
 ### Working directory
 
@@ -53,7 +101,7 @@ rcmd cd D:/projects/myapp
 rcmd pwd            # D:\projects\myapp
 rcmd npm run build  # runs inside D:\projects\myapp
 rcmd cd ..          # parent dir
-rcmd cd             # back to home
+rcmd cd             # home
 rcmd cd ~/notes     # ~ expands to home
 ```
 
@@ -94,13 +142,28 @@ rcmd "dir /b | findstr .txt"
 
 ## Limits
 
-* 120 s timeout per command by default (`-t` to change, max 600 s); the
-  process is killed and you get a `[rcmd] killed` note on stderr.
-* Output capped at about 1 MB per stream.
+* 120 s timeout per command by default (`-t` to change, max 600 s, `-t 0` = no
+  timeout).
+* ~4 MB of output per stream, after which the process is stopped.
 * `cmd` / `powershell` are rejected as the first word by design — call the
-  program directly (`rcmd npm -v`, `rcmd dir`) instead of wrapping it.
+  program directly (`rcmd npm -v`, `rcmd dir`).
 * Commands run without a shell, so shell syntax only works in the
   single-quoted form shown above.
+* One running process per session at a time; starting another replaces it.
+
+## Protocol (for scripting)
+
+`POST /run` returns `application/x-ndjson`, one JSON object per line:
+
+```json
+{"type":"start","cwd":"D:\\airl\\rcmd","session":"default","args":["npm","-v"]}
+{"type":"stdout","data":"12.2.1\r\n"}
+{"type":"stderr","data":""}
+{"type":"end","code":0,"cwd":"D:\\airl\\rcmd","ms":412,"truncated":false}
+```
+
+`POST /stdin` with `{"data":"text\n"}` writes to the running process, and
+`GET /info` returns the session's cwd and what is currently running.
 
 ## Security notes
 
