@@ -25,7 +25,9 @@ set -uo pipefail
 
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-BASE_URL="https://rcmd.proksycloud.stream"
+BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
+CLIENT_VERSION="3.0.0"
+CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
 
@@ -73,7 +75,7 @@ fi
 
 # Options -------------------------------------------------------------------
 CWD=""; TIMEOUT=""; SESSION=""; SEND=""; HAS_SEND=0
-DETACH=0; SHOW_PROMPT=1
+DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -83,6 +85,7 @@ while [[ $# -gt 0 ]]; do
     --send)       [[ -n "${2:-}" ]] || die "--send needs text";      SEND="$2"; HAS_SEND=1; shift 2 ;;
     -d|--detach)  DETACH=1; shift ;;
     -P|--no-prompt) SHOW_PROMPT=0; shift ;;
+    -V|--version) SHOW_VERSION=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; break ;;
     *)            break ;;
@@ -107,6 +110,22 @@ auth_headers=(-H "Content-Type: application/json" -H "X-RCMD-TOKEN: $TOKEN")
 b64out() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
 b64val() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
 
+# --version: compare this client with the bridge on the laptop --------------
+if [[ $SHOW_VERSION -eq 1 ]]; then
+  echo "rcmd client $CLIENT_VERSION (protocol $CLIENT_PROTOCOL)"
+  info="$(curl -sS "$BASE_URL/info" -H "X-RCMD-TOKEN: $TOKEN" 2>/dev/null)"
+  if [[ "$(printf '%s' "$info" | jq -r '.ok // false' 2>/dev/null)" == "true" ]]; then
+    srv_ver="$(printf '%s' "$info" | jq -r '.version // "?"')"
+    srv_proto="$(printf '%s' "$info" | jq -r '.protocol // "?"')"
+    echo "rcmd server $srv_ver (protocol $srv_proto) on $(printf '%s' "$info" | jq -r '.host // "?"')"
+    [[ "$srv_proto" == "$CLIENT_PROTOCOL" ]] || \
+      echo "WARNING: client protocol $CLIENT_PROTOCOL != server protocol $srv_proto — update the older side" >&2
+  else
+    echo "rcmd server: unreachable or token rejected" >&2
+  fi
+  exit 0
+fi
+
 # --send: write a line to the running process's stdin -----------------------
 if [[ $HAS_SEND -eq 1 ]]; then
   payload="$(jq -n -c --arg data "$SEND" --arg session "$SESSION" \
@@ -130,7 +149,8 @@ payload="$(jq -n -c \
   --arg cwd "$CWD" \
   --arg timeout "$TIMEOUT" \
   --argjson detach "$DETACH" \
-  '{args: $args, detach: ($detach == 1)}
+  --argjson v "$CLIENT_PROTOCOL" \
+  '{args: $args, detach: ($detach == 1), v: $v}
    + (if $cwd != "" then {cwd: $cwd} else {} end)
    + (if $timeout != "" then {timeout: ($timeout | tonumber)} else {} end)')"
 
@@ -141,6 +161,7 @@ trap 'rm -f "$statusfile"' EXIT
 code=0
 ended=0
 printed=0
+legacy_warn=0
 
 while IFS=$'\t' read -r etype edata ecode; do
   case "$etype" in
@@ -155,26 +176,39 @@ while IFS=$'\t' read -r etype edata ecode; do
     error)  b64out "$edata" >&2; printf '\n' >&2; code=1; printed=1 ;;
     end)    code="${ecode:-0}"; ended=1 ;;
     ping)   : ;;
+    legacy-out) b64out "$edata"; printed=1 ;;
+    legacy-err) b64out "$edata" >&2; printed=1; code="${ecode:-0}"; ended=1
+                legacy_warn=1 ;;
+    '?')    : ;;
   esac
 done < <(
   curl -sS -N -X POST "$BASE_URL/run" "${auth_headers[@]}" \
        --no-buffer --data-binary "$payload" |
-  jq -r --unbuffered '[
-      (.type // "?"),
-      ((.data // .error // .cwd // "") | @base64),
-      ((.code // 0) | tostring)
-    ] | @tsv' 2>/dev/null
+  jq -r --unbuffered '
+    if .type != null then
+      [ .type, ((.data // .error // .cwd // "") | @base64), ((.code // 0) | tostring) ]
+    else
+      # legacy server (buffered single JSON reply, no streaming)
+      [ "legacy-out", ((.stdout // "") | @base64), "" ],
+      [ "legacy-err", ((.stderr // .error // "") | @base64), ((.code // 0) | tostring) ]
+    end | @tsv' 2>/dev/null
   printf '%s' "${PIPESTATUS[0]}" > "$statusfile"
 )
 
 curl_status="$(cat "$statusfile" 2>/dev/null || echo 1)"
+
+# Client newer than the bridge: the server answered with plain JSON so this
+# command worked, but streaming is off until the laptop side is restarted.
+if [[ $legacy_warn -eq 1 ]]; then
+  echo "rcmd: warning: the laptop bridge is older than this client — restart server.js on the laptop (rcmd --version to check)" >&2
+fi
 
 if [[ $ended -eq 0 ]]; then
   echo >&2
   if [[ "$curl_status" != "0" ]]; then
     die "stream interrupted (curl exit $curl_status)"
   fi
-  die "no end-of-command event received"
+  die "no end-of-command event received — run 'rcmd --version' to compare client and server"
 fi
 
 # A prompt with no output would leave the cursor mid-line; close the line.

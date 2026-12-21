@@ -16,7 +16,18 @@ cd ~/rcmd
 bash install.sh
 ```
 
-`install.sh` puts `rcmd` (and a `rcmd-token` symlink) into `$PREFIX/bin`.
+`install.sh` symlinks `rcmd` and `rcmd-token` in `$PREFIX/bin` to the clone,
+so **`git pull` updates the installed command automatically**.
+
+### Updating
+
+```bash
+cd ~/rcmd && git pull          # symlinked install: nothing else to do
+rcmd --version                 # shows client + server version/protocol
+```
+
+If you installed an older copy before the symlink change, run `bash install.sh`
+once more to switch over.
 
 ## One-time setup: security token
 
@@ -44,7 +55,10 @@ rcmd [options] <command> [args...]
 | `-d, --detach` | keep the process running on the laptop if you Ctrl-C |
 | `-P, --no-prompt` | don't print the working-directory prompt line |
 | `--send <text>` | write a line to the stdin of the process running in the session |
+| `-V, --version` | client + server version and protocol |
 | `-h, --help` | usage |
+
+Set `RCMD_URL=https://other.host` to point at a different bridge.
 
 ### Working directory is shown on every call
 
@@ -163,7 +177,19 @@ rcmd "dir /b | findstr .txt"
 ```
 
 `POST /stdin` with `{"data":"text\n"}` writes to the running process, and
-`GET /info` returns the session's cwd and what is currently running.
+`GET /info` returns the session's cwd, version/protocol and what is running.
+
+### Client/server compatibility
+
+The client sends `"v": 2` with every run request.
+
+* **Old client + new server** — the server notices the missing version and
+  answers with the pre-streaming single JSON object, so a stale install keeps
+  working (buffered, no streaming) instead of printing `unknown error`.
+* **New client + old server** — the client recognises the plain JSON reply,
+  prints the output, and warns that the bridge needs restarting.
+
+Run `rcmd --version` to compare the two sides; a mismatch prints a warning.
 
 ## Security notes
 
