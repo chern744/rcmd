@@ -50,14 +50,16 @@ rcmd [options] <command> [args...]
 | Option | Meaning |
 |---|---|
 | `-C, --cwd <dir>` | change the laptop working directory first (persists) |
-| `-t, --timeout <sec>` | per-command timeout; `0` = no limit (default 120, max 600) |
+| `-t, --timeout <sec>` | after N seconds send Ctrl+C and keep waiting (default: **no timeout at all**) |
 | `-s, --session <id>` | separate cwd/env state (default `default`) |
 | `-i, --interactive` | open an interactive console (PowerShell) in a real pseudo-terminal |
-| `-d, --detach` | keep the process running on the laptop if you Ctrl-C |
+| `-d, --detach` | on disconnect, don't even send Ctrl+C — leave the process untouched |
 | `-P, --no-prompt` | don't print the working-directory prompt line |
 | `--color` / `--no-color` | force ANSI colour on/off (default: on in a terminal) |
 | `--send <text>` | write a line to the stdin of the process running in the session |
-| `--kill` | stop the process running in the session (whole process tree) |
+| `--interrupt` | send Ctrl+C to the process in the session (soft: cleanup can run) |
+| `--kill` | stop the process running in the session now (whole process tree) |
+| `--ps` | list what is running in the sessions |
 | `-V, --version` | client + server version and protocol |
 | `-h, --help` | usage |
 
@@ -132,23 +134,37 @@ The other features keep working in the same session: `rcmd --send "text"`
 writes to the console's stdin, `rcmd --kill` stops it from another tab, and
 `rcmd -s <id>` sessions are independent.
 
-### Stopping a process (Ctrl-C)
+### No timeout, and stopping without breaking cleanup
 
-Ctrl-C in Termux stops the **whole process tree** on the laptop — including the
-child of a `.cmd` shim, e.g. `npm run dev` (`cmd.exe` → `npm.cmd` → `node`):
+**There is no timeout by default.** A command runs until it finishes, however
+long that takes (a 10-minute build simply takes 10 minutes). `-t N` adds a
+*soft* timeout: after N seconds Ctrl+C is sent and the bridge **keeps
+waiting** — nothing is killed.
+
+Stopping is designed so a script can still run its cleanup — and ask you
+questions while doing it:
+
+| What you do | What happens |
+|---|---|
+| `Ctrl+C` in `rcmd some-script` | Ctrl+C is sent to the process; rcmd **keeps streaming**. Type a line + Enter and it goes to the process's stdin, so you can answer `Remove artifacts? [y/N]`. The command ends with the script's own exit code. |
+| `Ctrl+C` a second time | force stop: the whole process tree is killed (`--kill` does the same from another tab) |
+| connection drops / you close Termux | the process is **left running** (never killed) — use `rcmd --ps` to see it, `rcmd --kill` to stop it |
+| `rcmd --interrupt` (other tab) | soft Ctrl+C, like pressing Ctrl+C there |
+| `rcmd --kill` | hard stop, whole tree (`cmd.exe` → `npm.cmd` → `node`) |
+| `-t 3` timeout reached | Ctrl+C is sent, then it keeps waiting for the process to finish |
+
+Ctrl+C can only be *delivered* to a process that has a console: use
+`rcmd -i` for scripts that need interrupting, prompts and full-screen
+programs. For a plain (piped) process the bridge says so, keeps it running,
+and you can still answer its prompts by typing (`stdin` is forwarded) or stop
+it with a second Ctrl+C / `--kill`.
 
 ```bash
-rcmd -t 0 npm run dev     # Ctrl-C here -> dev server dies on the laptop
-```
-
-How it works: on SIGINT the client calls `POST /kill`, and if the connection
-just drops the bridge notices the closed stream and kills the tree as well.
-
-If you detached (`-d`), the process keeps running and you stop it explicitly:
-
-```bash
-rcmd -d -t 0 npm run dev   # Ctrl-C leaves it running
-rcmd --kill                # stop it later (whole tree)
+rcmd npm run build              # runs until done — no 120 s cut-off
+rcmd -t 600 npm run build       # optional: Ctrl+C at 10 min, waits for cleanup
+rcmd -i                         # console: Ctrl+C reaches the program itself
+rcmd --ps                       # what is running right now
+rcmd --kill                     # stop it (whole tree)
 ```
 
 ### Colour (ANSI) in Termux
@@ -244,8 +260,10 @@ rcmd "dir /b | findstr .txt"
 
 ## Limits
 
-* 120 s timeout per command by default (`-t` to change, max 600 s, `-t 0` = no
-  timeout).
+* No timeout by default; `-t N` is a soft timeout (Ctrl+C at N seconds, then it
+  keeps waiting). Nothing is killed automatically.
+* Processes are never killed when a connection drops — they stay listed in
+  `rcmd --ps` until they finish or you `--kill` them.
 * ~4 MB of output per stream, after which the process is stopped.
 * `cmd` / `powershell` are rejected as the first word by design — call the
   program directly (`rcmd npm -v`, `rcmd dir`).
@@ -301,6 +319,7 @@ Run `rcmd --version` to compare the two sides; a mismatch prints a warning.
 | `invalid security token` + `Hint: re-run rcmd-token <token>` | token mismatch | copy the token from `secret.json` on the laptop, run `rcmd-token <token>` |
 | `config … is not valid JSON` | `~/.config/rcmd/config.json` corrupted | `rcmd-token <token>` again |
 | `jq: parse error: Invalid numeric literal at line 1, column 6` | **stale client**: an old `rcmd` trying to parse a non-JSON reply | `cd ~/rcmd && git pull && bash install.sh` |
+| `this process has no console, so Ctrl+C cannot be delivered to it` | a piped process (not `rcmd -i`) has no console to receive Ctrl+C | it keeps running; answer its prompts by typing, or use `--kill` |
 | `unknown error` repeated | stale pre-streaming client | same as above |
 | `warning: the laptop bridge is older than this client` | client newer than the bridge | restart the bridge on the laptop |
 

@@ -28,7 +28,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.2.0"
+CLIENT_VERSION="3.3.0"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
@@ -42,7 +42,8 @@ Usage:  rcmd [options] <command> [args...]
 
 Options:
   -C, --cwd <dir>       change laptop working directory first (persists)
-  -t, --timeout <sec>   per-command timeout; 0 = no limit (default 120, max 600)
+  -t, --timeout <sec>   after N seconds send Ctrl+C and keep waiting for the
+                        process to finish (default: no limit at all)
   -s, --session <id>    separate cwd/env session (default "default")
   -d, --detach          keep the process running on the laptop if you Ctrl-C
   -P, --no-prompt       don't print the working directory prompt line
@@ -51,7 +52,9 @@ Options:
       --color           force ANSI colour on (default: on when stdout is a terminal)
       --no-color        force ANSI colour off (e.g. when piping to a file)
       --send <text>     write a line to stdin of the process running in the session
-      --kill            stop the process running in the session (whole process tree)
+      --interrupt       send Ctrl+C to the process in the session (soft: cleanup can run)
+      --kill            stop the process running in the session now (whole process tree)
+      --ps              list what is running in the sessions
   -h, --help
 
 The working directory of each call is printed first as a prompt, e.g.  D:\proj>
@@ -82,7 +85,8 @@ fi
 
 # Options -------------------------------------------------------------------
 CWD=""; TIMEOUT=""; SESSION=""; SEND=""; HAS_SEND=0
-DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0; DO_KILL=0; COLOR=""; INTERACTIVE=0
+DETACH=0; SHOW_PROMPT=1; SHOW_VERSION=0; DO_KILL=0; DO_INTERRUPT=0; DO_PS=0
+COLOR=""; INTERACTIVE=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -96,6 +100,8 @@ while [[ $# -gt 0 ]]; do
     --no-color)   COLOR=0; shift ;;
     -i|--interactive) INTERACTIVE=1; shift ;;
     --kill)       DO_KILL=1; shift ;;
+    --interrupt)  DO_INTERRUPT=1; shift ;;
+    --ps)         DO_PS=1; shift ;;
     -V|--version) SHOW_VERSION=1; shift ;;
     -h|--help)    usage; exit 0 ;;
     --)           shift; break ;;
@@ -160,6 +166,45 @@ if [[ $DO_KILL -eq 1 ]]; then
   rm -f "$tmpf"
   printf '%s\n' "$msg" >&2
   exit 1
+fi
+
+# --interrupt: soft stop — Ctrl+C into the console, cleanup can still run ----
+if [[ $DO_INTERRUPT -eq 1 ]]; then
+  payload="$(jq -n -c --arg session "$SESSION" '{session: $session}')"
+  tmpf="$(mktemp 2>/dev/null || echo "/tmp/rcmd-intf.$$")"
+  http="$(curl -s -o "$tmpf" -w '%{http_code}' -X POST "$BASE_URL/interrupt" "${auth_headers[@]}" \
+    --data-binary "$payload" 2>/dev/null || true)"
+  http="${http: -3}"; [[ -z "$http" ]] && http="000"
+  if ! jq -e . "$tmpf" >/dev/null 2>&1; then
+    bridge_down_msg "$http" "$(cat "$tmpf" 2>/dev/null)"
+    rm -f "$tmpf"; exit 1
+  fi
+  if [[ "$(jq -r '.ok // false' "$tmpf")" == "true" ]]; then
+    printf 'sent Ctrl+C to: %s (session %s)\n' "$(jq -r '.args | join(" ")' "$tmpf")" \
+      "$(jq -r '.session // "default"' "$tmpf")" >&2
+    rm -f "$tmpf"; exit 0
+  fi
+  jq -r '.error // "unknown error"' "$tmpf" >&2
+  jq -r '.hint // empty' "$tmpf" | sed 's/^/  hint: /' >&2
+  rm -f "$tmpf"; exit 1
+fi
+
+# --ps: what is running in the sessions -------------------------------------
+if [[ $DO_PS -eq 1 ]]; then
+  tmpf="$(mktemp 2>/dev/null || echo "/tmp/rcmd-psf.$$")"
+  http="$(curl -s -o "$tmpf" -w '%{http_code}' "$BASE_URL/sessions" -H "X-RCMD-TOKEN: $TOKEN" 2>/dev/null || true)"
+  http="${http: -3}"; [[ -z "$http" ]] && http="000"
+  if ! jq -e '.ok == true' "$tmpf" >/dev/null 2>&1; then
+    bridge_down_msg "$http" "$(cat "$tmpf" 2>/dev/null)"
+    rm -f "$tmpf"; exit 1
+  fi
+  if [[ "$(jq -r '.sessions | length' "$tmpf")" == "0" ]]; then
+    echo "nothing is running on the laptop"
+  else
+    jq -r '.sessions[] | "\(.session)\t\(if .pty then "console" else "piped" end)\t\(.args | join(" "))"' "$tmpf" |
+      while IFS=$'\t' read -r s kind cmd; do printf '%-10s %-8s %s\n' "$s" "$kind" "$cmd"; done
+  fi
+  rm -f "$tmpf"; exit 0
 fi
 
 # Decode $1 to stdout/stderr without command substitution (which would strip newlines).
@@ -233,8 +278,9 @@ run_interactive() {
   local args_json payload
   args_json="$(printf '%s\0' "$@" | tr '\0' '\n' | jq -R -s -c 'split("\n") | map(select(length > 0))')"
   payload="$(jq -n -c --argjson args "$args_json" --argjson cols "$cols" --argjson rows "$rows" \
-    --argjson v "$CLIENT_PROTOCOL" --argjson detach "$DETACH" \
-    '{args:$args, pty:true, cols:$cols, rows:$rows, v:$v, detach:($detach == 1)}')"
+    --argjson v "$CLIENT_PROTOCOL" --argjson detach "$DETACH" --arg cwd "$CWD" \
+    '{args:$args, pty:true, cols:$cols, rows:$rows, v:$v, detach:($detach == 1)}
+     + (if $cwd != "" then {cwd: $cwd} else {} end)')"
 
   # Global (not local): the EXIT trap below can fire after this function returns.
   RCMD_SAVED_TTY="$(stty -g)"
@@ -299,9 +345,11 @@ run_interactive() {
     }
     trap resize_frame WINCH
 
-    while IFS= read -rsn1 ch; do
+    # -d '' (NUL delimiter) so that LF is read as a byte instead of ending the
+    # read: pasted multi-line text then reaches the console intact.
+    while IFS= read -rsn1 -d '' ch; do
       chunk="$ch"
-      while IFS= read -rsn1 -t 0.01 ch2; do chunk+="$ch2"; done
+      while IFS= read -rsn1 -d '' -t 0.01 ch2; do chunk+="$ch2"; done
       if [[ "$chunk" == *$'\x1d'* ]]; then        # Ctrl+] : leave and close the console
         # (the terminal may batch it with escape-sequence replies)
         : > "$mark"
@@ -309,6 +357,10 @@ run_interactive() {
           --data-binary "$(jq -n -c --arg s "$run_session" '{session:$s}')" 2>/dev/null
         exit 0
       fi
+      # Enter is CR in a console; turn pasted LF / CRLF into CR so multi-line
+      # pastes execute instead of sitting on the line.
+      chunk="${chunk//$'\r\n'/$'\r'}"
+      chunk="${chunk//$'\n'/$'\r'}"
       send_chunk "$chunk"
     done
   ) <&9 &
@@ -363,21 +415,69 @@ payload="$(jq -n -c \
    + (if $timeout != "" then {timeout: ($timeout | tonumber)} else {} end)')"
 
 statusfile="$(mktemp 2>/dev/null || echo "/tmp/rcmd-status.$$")"
-trap 'rm -f "$statusfile"' EXIT
+fifo="$(mktemp -u 2>/dev/null || echo "/tmp/rcmd-fifo.$$")"
+reader_pid=""; stdin_fwd=""; interrupt_sent=0
 
-# Ctrl-C: stop the process on the laptop (whole tree) and exit cleanly.
+_rcmd_cleanup() {
+  [[ -n "${stdin_fwd:-}" ]] && kill "$stdin_fwd" 2>/dev/null
+  [[ -n "${reader_pid:-}" ]] && kill "$reader_pid" 2>/dev/null
+  rm -f "$statusfile" "$fifo"
+}
+trap _rcmd_cleanup EXIT
+
+# Forward lines typed after a Ctrl+C to the remote process's stdin, so a
+# cleanup prompt ("are you sure? y/N", "press Enter to continue") can be answered.
+forward_stdin() {
+  local line
+  while IFS= read -r line; do
+    printf '%s\n' "$line" | jq -Rs -c '{data: .}' |
+      curl -s -o /dev/null -m 10 -X POST "$BASE_URL/stdin" "${auth_headers[@]}" \
+        --data-binary @- 2>/dev/null
+  done
+}
+
+# Ctrl+C does what it does in a terminal: it sends Ctrl+C to the process and
+# keeps watching, so the script can run its cleanup (which may still ask for
+# input). A second Ctrl+C stops it outright.
 on_int() {
-  printf '\n' >&2
-  if [[ $DETACH -eq 0 ]]; then
-    curl -s -m 5 -X POST "$BASE_URL/kill" "${auth_headers[@]}" \
-      --data-binary "$(jq -n -c --arg s "$SESSION" '{session: $s}')" >/dev/null 2>&1
-    echo "rcmd: stopped the process on the laptop" >&2
-  else
-    echo "rcmd: detached - the process keeps running on the laptop (stop it with: rcmd --kill$([[ -n "$SESSION" ]] && printf ' -s %s' "$SESSION"))" >&2
+  if [[ $interrupt_sent -eq 0 ]]; then
+    interrupt_sent=1
+    local tmpi ok
+    tmpi="$(mktemp 2>/dev/null || echo "/tmp/rcmd-int.$$")"
+    curl -s -o "$tmpi" -m 10 -X POST "$BASE_URL/interrupt" "${auth_headers[@]}" \
+      --data-binary "$(jq -n -c --arg s "$SESSION" '{session: $s}')" 2>/dev/null
+    ok="$(jq -r '.ok // false' "$tmpi" 2>/dev/null)"
+    echo >&2
+    if [[ "$ok" == "true" ]]; then
+      echo "rcmd: Ctrl+C sent — the process is still running so its cleanup can finish." >&2
+    else
+      printf 'rcmd: %s\n' "$(jq -r '.error // "could not reach the bridge"' "$tmpi" 2>/dev/null)" >&2
+      echo "rcmd: the process is still running." >&2
+    fi
+    rm -f "$tmpi"
+    echo "rcmd: type a line + Enter to answer its stdin prompt; Ctrl+C again stops it now." >&2
+    if [[ -t 0 && -z "$stdin_fwd" ]]; then
+      # background jobs get /dev/null as stdin: hand over the terminal on fd 9
+      exec 9<&0
+      forward_stdin <&9 &
+      stdin_fwd=$!
+      exec 9<&-
+    fi
+    return 0
   fi
+  curl -s -m 5 -X POST "$BASE_URL/kill" "${auth_headers[@]}" \
+    --data-binary "$(jq -n -c --arg s "$SESSION" '{session: $s}')" >/dev/null 2>&1
+  printf '\nrcmd: stopped the process on the laptop\n' >&2
   exit 130
 }
-trap on_int INT TERM
+# TERM (e.g. `timeout`, closing the terminal): stop watching but leave the
+# process alone, so cleanup can still finish.
+on_term() {
+  printf '\nrcmd: left the process running on the laptop (stop it with: rcmd --kill)\n' >&2
+  exit 130
+}
+trap on_int INT
+trap on_term TERM
 
 # Stream: one jq process turns NDJSON events into TSV  type <TAB> base64(data) <TAB> code
 code=0
@@ -385,7 +485,8 @@ ended=0
 printed=0
 legacy_warn=0
 
-while IFS=$'\t' read -r etype edata ecode; do
+handle_event() {
+  local etype="$1" edata="$2" ecode="$3" err_text raw_text cwd_now
   case "$etype" in
     start)
       if [[ $SHOW_PROMPT -eq 1 ]]; then
@@ -421,7 +522,9 @@ while IFS=$'\t' read -r etype edata ecode; do
       code=1; ended=1; printed=1 ;;
     '?')    : ;;
   esac
-done < <(
+}
+
+stream_tsv() {
   curl -s -N -X POST "$BASE_URL/run" "${auth_headers[@]}" \
        --no-buffer --data-binary "$payload" 2>/dev/null |
   jq -R -r --unbuffered '
@@ -441,8 +544,32 @@ done < <(
         [ "legacy-err", (($o.stderr // "") | @base64), (($o.code // 0) | tostring) ]
       end
     | @tsv' 2>/dev/null
-  printf '%s' "${PIPESTATUS[0]}" > "$statusfile"
-)
+}
+
+# Read the event stream through a fifo so an interrupted `read` does not end
+# the loop (a `< <(...)` redirect would lose the rest of the stream on Ctrl-C).
+if mkfifo "$fifo" 2>/dev/null; then
+  # trap '' INT: curl/jq are in our process group, so Ctrl-C would kill the
+  # stream we want to keep reading while the remote cleanup runs.
+  ( trap '' INT; stream_tsv; printf '%s' "${PIPESTATUS[0]}" > "$statusfile" ) > "$fifo" &
+  reader_pid=$!
+  exec 3< "$fifo"
+  while :; do
+    if IFS=$'\t' read -r -u 3 etype edata ecode; then
+      handle_event "$etype" "$edata" "$ecode"
+      [[ $ended -eq 1 ]] && break
+    else
+      kill -0 "$reader_pid" 2>/dev/null || break
+      sleep 0.05
+    fi
+  done
+  exec 3<&-
+else
+  while IFS=$'\t' read -r etype edata ecode; do
+    handle_event "$etype" "$edata" "$ecode"
+    [[ $ended -eq 1 ]] && break
+  done < <( trap '' INT; stream_tsv; printf '%s' "${PIPESTATUS[0]}" > "$statusfile" )
+fi
 
 curl_status="$(cat "$statusfile" 2>/dev/null || echo 1)"
 
