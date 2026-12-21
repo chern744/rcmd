@@ -26,7 +26,7 @@ set -uo pipefail
 CONFIG_DIR="$HOME/.config/rcmd"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 BASE_URL="${RCMD_URL:-https://rcmd.proksycloud.stream}"
-CLIENT_VERSION="3.0.0"
+CLIENT_VERSION="3.0.1"
 CLIENT_PROTOCOL=2
 
 die() { echo "rcmd: error: $*" >&2; exit 1; }
@@ -100,8 +100,26 @@ command -v jq     >/dev/null 2>&1 || die "jq not found. Install: pkg install jq"
 command -v base64 >/dev/null 2>&1 || die "base64 not found. Install: pkg install coreutils"
 
 [[ -f "$CONFIG_FILE" ]] || die "no token configured. Run: rcmd-token <your-security-token>"
-TOKEN="$(jq -r '.token // empty' "$CONFIG_FILE")"
+if ! TOKEN="$(jq -r '.token // empty' "$CONFIG_FILE" 2>/dev/null)"; then
+  die "$CONFIG_FILE is not valid JSON — re-run: rcmd-token <your-security-token>"
+fi
 [[ -n "$TOKEN" ]] || die "config at $CONFIG_FILE has no token field"
+
+# Explain a non-JSON reply (bridge down -> Cloudflare 502 page, tunnel 404, ...)
+# instead of letting jq print "parse error".
+bridge_down_msg() {
+  local http="${1:-}" body="${2:-}" code="" first=""
+  if [[ "$body" =~ ^error\ code:\ ([0-9]{3}) ]]; then code="${BASH_REMATCH[1]}"; fi
+  [[ -z "$code" ]] && code="$http"
+  first="$(printf '%s' "$body" | tr -d '\r' | head -n 3 | tr '\n' ' ' | cut -c1-200)"
+  if [[ -z "$code" || "$code" == "000" ]]; then
+    echo "rcmd: the laptop bridge is not responding (no reply from $BASE_URL)" >&2
+  else
+    echo "rcmd: the laptop bridge is not responding (Cloudflare HTTP ${code})" >&2
+  fi
+  [[ -n "$first" ]] && echo "  reply: $first" >&2
+  echo "  hint: start it on the laptop with run-tunnel.bat; log in rcmd-bridge.log" >&2
+}
 
 auth_headers=(-H "Content-Type: application/json" -H "X-RCMD-TOKEN: $TOKEN")
 [[ -n "$SESSION" ]] && auth_headers+=(-H "X-RCMD-SESSION: $SESSION")
@@ -113,29 +131,48 @@ b64val() { printf '%s' "$1" | base64 -d 2>/dev/null || true; }
 # --version: compare this client with the bridge on the laptop --------------
 if [[ $SHOW_VERSION -eq 1 ]]; then
   echo "rcmd client $CLIENT_VERSION (protocol $CLIENT_PROTOCOL)"
-  info="$(curl -sS "$BASE_URL/info" -H "X-RCMD-TOKEN: $TOKEN" 2>/dev/null)"
-  if [[ "$(printf '%s' "$info" | jq -r '.ok // false' 2>/dev/null)" == "true" ]]; then
-    srv_ver="$(printf '%s' "$info" | jq -r '.version // "?"')"
-    srv_proto="$(printf '%s' "$info" | jq -r '.protocol // "?"')"
-    echo "rcmd server $srv_ver (protocol $srv_proto) on $(printf '%s' "$info" | jq -r '.host // "?"')"
+  tmpf="$(mktemp 2>/dev/null || echo "/tmp/rcmd-info.$$")"
+  http="$(curl -s -o "$tmpf" -w '%{http_code}' "$BASE_URL/info" -H "X-RCMD-TOKEN: $TOKEN" 2>/dev/null || true)"
+  http="${http: -3}"
+  [[ -z "$http" ]] && http="000"
+  if jq -e '.ok == true' "$tmpf" >/dev/null 2>&1; then
+    srv_ver="$(jq -r '.version // "?"' "$tmpf")"
+    srv_proto="$(jq -r '.protocol // "?"' "$tmpf")"
+    echo "rcmd server $srv_ver (protocol $srv_proto) on $(jq -r '.host // "?"' "$tmpf")"
+    echo "  cwd: $(jq -r '.cwd // "?"' "$tmpf")"
     [[ "$srv_proto" == "$CLIENT_PROTOCOL" ]] || \
       echo "WARNING: client protocol $CLIENT_PROTOCOL != server protocol $srv_proto — update the older side" >&2
+    rm -f "$tmpf"
+    exit 0
+  elif [[ "$http" == "401" ]]; then
+    echo "rcmd server: token rejected (HTTP 401) — re-run: rcmd-token <token>" >&2
   else
-    echo "rcmd server: unreachable or token rejected" >&2
+    bridge_down_msg "$http" "$(cat "$tmpf" 2>/dev/null)"
   fi
-  exit 0
+  rm -f "$tmpf"
+  exit 1
 fi
 
 # --send: write a line to the running process's stdin -----------------------
 if [[ $HAS_SEND -eq 1 ]]; then
   payload="$(jq -n -c --arg data "$SEND" --arg session "$SESSION" \
     '{data: ($data + "\n")} + (if $session != "" then {session: $session} else {} end)')"
-  response="$(curl -sS -X POST "$BASE_URL/stdin" "${auth_headers[@]}" --data-binary "$payload")" \
-    || die "request to $BASE_URL failed"
-  if [[ "$(printf '%s' "$response" | jq -r '.ok // false')" == "true" ]]; then
-    exit 0
+  tmpf="$(mktemp 2>/dev/null || echo "/tmp/rcmd-send.$$")"
+  http="$(curl -s -o "$tmpf" -w '%{http_code}' -X POST "$BASE_URL/stdin" "${auth_headers[@]}" \
+    --data-binary "$payload" 2>/dev/null || true)"
+  http="${http: -3}"; [[ -z "$http" ]] && http="000"
+  if ! jq -e . "$tmpf" >/dev/null 2>&1; then
+    bridge_down_msg "$http" "$(cat "$tmpf" 2>/dev/null)"
+    rm -f "$tmpf"
+    exit 1
   fi
-  printf '%s\n' "$response" | jq -r '.error // "unknown error"' >&2
+  if [[ "$(jq -r '.ok // false' "$tmpf")" == "true" ]]; then
+    rm -f "$tmpf"; exit 0
+  fi
+  msg="$(jq -r '.error // "unknown error"' "$tmpf")"
+  rm -f "$tmpf"
+  printf '%s\n' "$msg" >&2
+  [[ "$msg" == *"invalid security token"* ]] && echo "Hint: re-run rcmd-token <token>" >&2
   exit 1
 fi
 
@@ -173,25 +210,52 @@ while IFS=$'\t' read -r etype edata ecode; do
       ;;
     stdout) b64out "$edata"; printed=1 ;;
     stderr) b64out "$edata" >&2; printed=1 ;;
-    error)  b64out "$edata" >&2; printf '\n' >&2; code=1; printed=1 ;;
+    error)
+      err_text="$(b64val "$edata")"
+      printf '%s\n' "$err_text" >&2
+      if [[ "$err_text" == *"invalid security token"* ]]; then
+        echo "Hint: re-run rcmd-token <token>" >&2
+      fi
+      code=1; ended=1; printed=1 ;;
     end)    code="${ecode:-0}"; ended=1 ;;
     ping)   : ;;
     legacy-out) b64out "$edata"; printed=1 ;;
     legacy-err) b64out "$edata" >&2; printed=1; code="${ecode:-0}"; ended=1
                 legacy_warn=1 ;;
+    raw)
+      # Non-JSON reply: bridge down / Cloudflare error / tunnel 404.
+      raw_text="$(b64val "$edata")"
+      case "$raw_text" in
+        "error code:"*|*"<html"*|*"<!DOCTYPE"*|*"Bad Gateway"*|*"Gateway"*)
+          bridge_down_msg "" "$raw_text" ;;
+        *)
+          printf 'rcmd: unexpected non-JSON reply from the bridge: %s\n' \
+            "$(printf '%s' "$raw_text" | cut -c1-200)" >&2
+          echo "  hint: check the bridge on the laptop (run-tunnel.bat, rcmd.log)" >&2 ;;
+      esac
+      code=1; ended=1; printed=1 ;;
     '?')    : ;;
   esac
 done < <(
-  curl -sS -N -X POST "$BASE_URL/run" "${auth_headers[@]}" \
-       --no-buffer --data-binary "$payload" |
-  jq -r --unbuffered '
-    if .type != null then
-      [ .type, ((.data // .error // .cwd // "") | @base64), ((.code // 0) | tostring) ]
-    else
-      # legacy server (buffered single JSON reply, no streaming)
-      [ "legacy-out", ((.stdout // "") | @base64), "" ],
-      [ "legacy-err", ((.stderr // .error // "") | @base64), ((.code // 0) | tostring) ]
-    end | @tsv' 2>/dev/null
+  curl -s -N -X POST "$BASE_URL/run" "${auth_headers[@]}" \
+       --no-buffer --data-binary "$payload" 2>/dev/null |
+  jq -R -r --unbuffered '
+    . as $line
+    | ($line | try fromjson catch null) as $o
+    | if $o == null then
+        # not JSON at all: Cloudflare/origin error page, tunnel 404, ...
+        [ "raw", ($line | @base64), "" ]
+      elif $o.type != null then
+        [ $o.type, (($o.data // $o.error // $o.cwd // "") | @base64), (($o.code // 0) | tostring) ]
+      elif $o.ok == false then
+        # JSON error reply (401 invalid token, 404, 409 no running process, ...)
+        [ "error", (($o.error // "unknown error") | @base64), "1" ]
+      else
+        # legacy server (buffered single JSON reply, no streaming)
+        [ "legacy-out", (($o.stdout // "") | @base64), "" ],
+        [ "legacy-err", (($o.stderr // "") | @base64), (($o.code // 0) | tostring) ]
+      end
+    | @tsv' 2>/dev/null
   printf '%s' "${PIPESTATUS[0]}" > "$statusfile"
 )
 
@@ -204,11 +268,13 @@ if [[ $legacy_warn -eq 1 ]]; then
 fi
 
 if [[ $ended -eq 0 ]]; then
-  echo >&2
   if [[ "$curl_status" != "0" ]]; then
-    die "stream interrupted (curl exit $curl_status)"
+    if [[ $SHOW_PROMPT -eq 1 ]]; then printf '\n' >&2; fi
+    bridge_down_msg "" ""
+    exit 1
   fi
-  die "no end-of-command event received — run 'rcmd --version' to compare client and server"
+  if [[ $SHOW_PROMPT -eq 1 ]]; then printf '\n' >&2; fi
+  die "no reply from the bridge — run 'rcmd --version' to compare client and server"
 fi
 
 # A prompt with no output would leave the cursor mid-line; close the line.

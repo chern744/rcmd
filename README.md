@@ -191,6 +191,33 @@ The client sends `"v": 2` with every run request.
 
 Run `rcmd --version` to compare the two sides; a mismatch prints a warning.
 
+## Troubleshooting
+
+| What you see | Meaning | Fix |
+|---|---|---|
+| `the laptop bridge is not responding (Cloudflare HTTP 502)` with `reply: error code: 502` | Cloudflare is up but nothing is listening on the laptop | run `run-tunnel.bat` (or `start-bridge.bat`) on the laptop; log: `rcmd-bridge.log` |
+| `the laptop bridge is not responding (no reply from …)` | the tunnel/host cannot be reached at all | check internet, `cloudflared`, and `tunnel-token.txt` |
+| `invalid security token` + `Hint: re-run rcmd-token <token>` | token mismatch | copy the token from `secret.json` on the laptop, run `rcmd-token <token>` |
+| `config … is not valid JSON` | `~/.config/rcmd/config.json` corrupted | `rcmd-token <token>` again |
+| `jq: parse error: Invalid numeric literal at line 1, column 6` | **stale client**: an old `rcmd` trying to parse a non-JSON reply | `cd ~/rcmd && git pull && bash install.sh` |
+| `unknown error` repeated | stale pre-streaming client | same as above |
+| `warning: the laptop bridge is older than this client` | client newer than the bridge | restart the bridge on the laptop |
+
+`rcmd --version` compares both sides and exits non-zero when the bridge is
+unreachable or the token is rejected.
+
+## Laptop side (for reference)
+
+| File | Role |
+|---|---|
+| `server.js` | the bridge — streams NDJSON, runs commands, `127.0.0.1:8689` |
+| `supervisor.js` | restarts the bridge if it exits (backs off 1→10 s) |
+| `start-bridge.bat` | starts the supervised bridge detached, logs to `rcmd-bridge.log` |
+| `run-tunnel.bat` | `start-bridge.bat` + `cloudflared tunnel run` |
+| `stop-bridge.bat` | stops whatever listens on 8689 and the supervisor |
+| `secret.json` | the security token (**never** commit) |
+| `tunnel-token.txt` | Cloudflare tunnel token (**never** commit) |
+
 ## Security notes
 
 * The tunnel is public (`https://rcmd.proksycloud.stream`), but every request
